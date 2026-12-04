@@ -1,7 +1,7 @@
 """跨模块业务接口：提供模块间关联查询和工作流数据。"""
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 from app.business import (
     aggregate_annual_data,
@@ -14,6 +14,8 @@ from app.business import (
     get_training_quota,
     get_workshop_names,
     get_document_titles,
+    list_released_slots,
+    trace_festival_slot,
 )
 
 router = APIRouter(prefix="/api/business", tags=["跨模块业务"])
@@ -74,3 +76,18 @@ def restoration_recommendations() -> list[dict]:
 def aggregate_report(year: str) -> dict:
     """聚合所有模块数据，用于生成年度报告。"""
     return aggregate_annual_data(year)
+
+
+@router.get("/festival-slot")
+def festival_slot(festival: str, time: str) -> dict:
+    """跟踪原暂排的释放结果：是否已释放、是否已重新领用、可领用候补单。"""
+    trace = trace_festival_slot(festival, time)
+    if trace is None:
+        raise HTTPException(status_code=404, detail=f"未找到节庆「{festival}」在{time}的档期记录")
+    return trace
+
+
+@router.get("/released-slots")
+def released_slots() -> list[dict]:
+    """已释放档期清单：后续分配须核对临场候补单与保护单位确切参演答复。"""
+    return list_released_slots()

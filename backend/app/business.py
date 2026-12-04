@@ -259,3 +259,150 @@ def get_restoration_recommendations() -> list[dict[str, Any]]:
                     "suggested_action": "建议启动修复保护",
                 })
     return recommendations
+
+
+# ---- 民俗节庆档期与展演临场候补 ----
+# 占用开放场次的“有效用途”：暂排申请与已确认节庆。
+FESTIVAL_ACTIVE_STATUSES = ("暂排中", "已确认")
+# 已办结的节庆状态：释放/空场/撤回都不再占用档期，也不再挂待补。
+FESTIVAL_TERMINAL_STATUSES = ("已释放", "空场关闭", "已撤回")
+EXHIBITION_WAITLIST_CONFIRMED = "已确认候补"
+EXHIBITION_SLOT_CLAIMED = "已领用"
+REPLY_PENDING = "暂未答复"
+REPLY_ATTEND = "已答复参加"
+
+
+def get_confirmed_heritage_item_profiles() -> list[dict[str, Any]]:
+    """已确认的非遗项目档案，补入节庆参与项目时只接受这些档案。"""
+    return [
+        r for r in store.rows("heritage_item")
+        if r.get("status") == "已确认" and r.get("项目名称")
+    ]
+
+
+def find_heritage_item_profile(project_name: str) -> dict[str, Any] | None:
+    """按项目名称查找已确认项目档案；找不到即不具备补入资格。"""
+    return next(
+        (r for r in get_confirmed_heritage_item_profiles()
+         if r.get("项目名称") == project_name),
+        None,
+    )
+
+
+def festival_rows_for_slot(festival_name: str, time_slot: str) -> list[dict[str, Any]]:
+    """同一节庆同一段时间安排下的全部节庆记录（含已办结的原暂排）。"""
+    return [
+        r for r in store.rows("festival")
+        if r.get("节庆名称") == festival_name and r.get("时间安排") == time_slot
+    ]
+
+
+def find_festival_slot(festival_name: str, time_slot: str) -> dict[str, Any] | None:
+    rows = festival_rows_for_slot(festival_name, time_slot)
+    return rows[0] if rows else None
+
+
+def active_slot_holder(
+    festival_name: str, time_slot: str, exclude_id: int | None = None,
+) -> dict[str, Any] | None:
+    """当前占用该开放场次的有效用途（暂排中/已确认节庆）。"""
+    return next(
+        (r for r in festival_rows_for_slot(festival_name, time_slot)
+         if r.get("id") != exclude_id and r.get("status") in FESTIVAL_ACTIVE_STATUSES),
+        None,
+    )
+
+
+def waitlist_rows_for_slot(festival_name: str, time_slot: str) -> list[dict[str, Any]]:
+    """挂在该节庆档期下的展演候补/领用记录。"""
+    return [
+        r for r in store.rows("exhibition")
+        if r.get("关联节庆") == festival_name and r.get("举办时间") == time_slot
+    ]
+
+
+def confirmed_waitlists(
+    festival_name: str | None = None, time_slot: str | None = None,
+) -> list[dict[str, Any]]:
+    """已确认的临场候补单，可按节庆与档期过滤。"""
+    rows = [
+        r for r in store.rows("exhibition")
+        if r.get("status") == EXHIBITION_WAITLIST_CONFIRMED
+    ]
+    if festival_name is not None:
+        rows = [r for r in rows if r.get("关联节庆") == festival_name]
+    if time_slot is not None:
+        rows = [r for r in rows if r.get("举办时间") == time_slot]
+    return rows
+
+
+def slot_reassigned_by(festival_name: str, time_slot: str) -> dict[str, Any] | None:
+    """档期释放后的重新领用方：新的节庆有效用途，或已领用的展演候补单。"""
+    holder = active_slot_holder(festival_name, time_slot)
+    if holder is not None:
+        return {"module": "festival", "entry": holder}
+    claimed = next(
+        (r for r in waitlist_rows_for_slot(festival_name, time_slot)
+         if r.get("status") == EXHIBITION_SLOT_CLAIMED),
+        None,
+    )
+    if claimed is not None:
+        return {"module": "exhibition", "entry": claimed}
+    return None
+
+
+def slot_is_taken(
+    festival_name: str, time_slot: str, exclude_id: int | None = None,
+) -> bool:
+    """档期是否已被有效用途或已领用候补单占用（唯一档期不可争用）。"""
+    if active_slot_holder(festival_name, time_slot, exclude_id) is not None:
+        return True
+    return any(
+        r.get("status") == EXHIBITION_SLOT_CLAIMED
+        for r in waitlist_rows_for_slot(festival_name, time_slot)
+    )
+
+
+def trace_festival_slot(festival_name: str, time_slot: str) -> dict[str, Any] | None:
+    """跟踪原暂排的释放结果：是否已释放、是否已被重新领用、可领用候补单。"""
+    row = find_festival_slot(festival_name, time_slot)
+    if row is None:
+        return None
+    reassigned = slot_reassigned_by(festival_name, time_slot)
+    candidates = [
+        r for r in confirmed_waitlists(festival_name, time_slot)
+        if r.get("参演答复") == REPLY_ATTEND
+    ]
+    return {
+        "节庆名称": festival_name,
+        "时间安排": time_slot,
+        "原暂排编号": row.get("关联暂排编号") or row.get("登记编号") or "",
+        "原暂排状态": row.get("status"),
+        "参与项目": row.get("参与项目", ""),
+        "参与情况": row.get("参与情况", ""),
+        "已释放": row.get("status") == "已释放",
+        "释放范围说明": row.get("释放范围说明", ""),
+        "已重新领用": reassigned is not None,
+        "领用方模块": reassigned["module"] if reassigned else None,
+        "领用记录编号": (
+            reassigned["entry"].get("候补单号") or reassigned["entry"].get("登记编号")
+        ) if reassigned else None,
+        "可领用候补单": [
+            {
+                "id": r.get("id"),
+                "活动名称": r.get("活动名称", ""),
+                "候补单号": r.get("候补单号", ""),
+                "参演答复": r.get("参演答复", ""),
+            }
+            for r in candidates
+        ],
+    }
+
+
+def list_released_slots() -> list[dict[str, Any]]:
+    """全部已释放档期及其临场候补跟踪信息。"""
+    traces = [
+        trace_festival_slot(r.get("节庆名称", ""), r.get("时间安排", ""))
+        for r in store.rows("festival") if r.get("status") == "已释放"
+    ]
+    return [trace for trace in traces if trace is not None]
